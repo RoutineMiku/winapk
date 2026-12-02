@@ -1,20 +1,37 @@
-# WinApk — Windows 安卓虚拟机（自研 WHPX 内核 + 可选 QEMU 后端）
+# WinApk — Windows 安卓虚拟机（四引擎可切换）
 
 > 仓库：https://github.com/RoutineMiku/winapk
 >
 > 在 Windows 上运行安卓系统：浏览/下载镜像、创建虚拟机、装 APK、调试 ADB。
-> 默认引擎是**自研 WHPX 虚拟化内核**（直接用 Windows Hypervisor Platform API，不依赖 QEMU）。
+> 默认引擎是**自研 WHPX 虚拟化内核**；也可随时切换到 QEMU / VirtualBox / Hyper-V。
 
 ---
 
-## 1. 两条引擎路线
+## 1. 四种虚拟化引擎（任意切换）
 
-| 引擎 | 依赖 | 状态 | 说明 |
-|---|---|---|---|
-| **WHPX 自研内核**（默认） | 仅 Windows 自带 WHPX | 🚧 内核通路已跑通，安卓引导链开发中 | 通过 `WinHvPlatform.dll` 创建分区、映射内存、运行 vCPU，自带串口/IO 设备模型 |
-| QEMU | 需安装 QEMU | ✅ 可用 | 成熟的临时方案，支持 virtio / virgl / USB 透传 |
+主窗口右上角「虚拟化引擎」下拉框即时切换，设置持久化到 `%LOCALAPPDATA%/winapk/settings.json`。
+点「引擎自检」打开**引擎中心**，四个页签并排显示各自诊断、能力矩阵和修复入口。
 
-启动前系统会检查引擎可用性；WHPX 不可用时给出**可执行的修复步骤**，而不是含糊报错。
+| 引擎 | 依赖 | 3D | USB/蓝牙 | 快照 | 性能 | 说明 |
+|---|---|---|---|---|---|---|
+| **WHPX 自研内核**（默认） | Windows 自带 WHPX | ❌ | ❌ | ❌ | ✅ | 零第三方依赖，直接调 `WinHvPlatform.dll`；🚧 Android 引导链开发中 |
+| QEMU | 需安装 QEMU | ✅ virgl | ✅ | ✅ | WHPX 加速时好 | 兼容性最好，支持 virtio / virgl / USB 透传 |
+| VirtualBox | 需安装 VirtualBox | 实验性 | ✅ | ✅ | ✅ | VMSVGA 3D、USB 过滤器、快照完善 |
+| Hyper-V | Windows 自带，需管理员 | ❌ | ❌ | ✅ | ✅ 最好 | 裸机虚拟化，无 3D / USB / 音频直通 |
+
+能力差异会同步显示在「设备设置」里：不支持的项目直接禁用，避免做出无效配置。
+
+### 1.1 各引擎的启用方式
+
+- **WHPX**：双击 `tools/enable-whpx.cmd`（自提权），重启后在引擎中心点「重新诊断」。
+- **QEMU**：把 `qemu-system-x86_64.exe` 放到 `%LOCALAPPDATA%/winapk/qemu`，或安装官方 QEMU。
+- **VirtualBox**：从 https://www.virtualbox.org/wiki/Downloads 安装，安装时勾选 USB 支持。
+  程序会自动执行 `VBoxManage createvm / modifyvm / storageattach / natpf1 / startvm`，
+  并把 raw 镜像转换为 VDI。
+- **Hyper-V**：管理员运行 `tools/enable-hyperv.cmd` → 重启 → **右键 WinApk.exe 以管理员身份运行**。
+  Hyper-V 的管理命令必须提权；程序会自动创建 Gen2 虚拟机、虚拟交换机和 ADB 端口映射。
+
+启动前系统会检查所选引擎的可用性；不可用时给出**可执行的修复步骤**，而不是含糊报错。
 
 ## 2. 自研 WHPX 内核当前能力
 
@@ -47,7 +64,7 @@
 - 中断控制器（虚拟 LAPIC / IOAPIC）与定时器（PIT/HPET）
 - Android 所需的 device tree / ACPI 描述
 
-### ⚠️ 本机实测阻塞点（重要）
+### ⚠️ 本机实测阻塞点（仅影响 WHPX 自研内核 / QEMU 硬件加速）
 
 在 AMD Ryzen + VBS 环境下实测：
 
@@ -143,6 +160,11 @@ build.bat                           # 打包 dist/WinApk.exe
 ```
 winapk/
   core/
+    backends/        四引擎统一抽象层
+      base.py         诊断 / 能力矩阵 / 启动计划模型
+      __init__.py     引擎注册表与 QEMU/WHPX 适配器
+      vbox.py         VirtualBox（VBoxManage CLI）
+      hyperv.py       Hyper-V（PowerShell）
     whpx/            自研虚拟化内核
       consts.py        WHPX 常量与错误码翻译
       platform.py      ctypes 绑定 + 环境诊断（可选导出自动降级）
@@ -158,9 +180,11 @@ winapk/
     adb.py           ADB 封装
     store.py         虚拟机配置持久化
     settings.py      引擎选择等应用设置
-  ui/                PySide6 界面（主窗口/镜像市场/设备设置/WHPX 控制台）
+    machine.py       QEMU 进程 + VBox/Hyper-V 外部运行时
+  ui/                PySide6 界面（主窗口/镜像市场/设备设置/引擎中心/WHPX 控制台）
 tools/
   enable-whpx.cmd    自提权的 WHPX 启用脚本
+  enable-hyperv.cmd  自提权的 Hyper-V 启用脚本
 ```
 
 ## 8. 许可证

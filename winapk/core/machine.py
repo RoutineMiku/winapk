@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import socket
+import subprocess
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QProcess, Signal
+from PySide6.QtCore import QObject, QProcess, QThread, QTimer, Signal
+
+from .backends.base import LaunchPlan
 
 
 class VMRuntime(QObject):
@@ -82,8 +85,126 @@ class VMRuntime(QObject):
             self.process.kill()
 
 
+class _PlanWorker(QThread):
+    """在后台顺序执行 LaunchPlan 中的命令。"""
+
+    line = Signal(str)
+    done = Signal(bool, str)
+
+    def __init__(self, plan: LaunchPlan, parent=None) -> None:
+        super().__init__(parent)
+        self.plan = plan
+        self._abort = False
+
+    def stop(self) -> None:
+        self._abort = True
+
+    def run(self) -> None:  # noqa: D102
+        for cmd in self.plan.steps:
+            if self._abort:
+                break
+            if cmd.description:
+                self.line.emit(f"[winapk] {cmd.description}")
+            try:
+                r = subprocess.run(
+                    cmd.argv, capture_output=True, text=True,
+                    timeout=cmd.timeout or None, errors="replace",
+                )
+                out = ((r.stdout or "") + (r.stderr or "")).strip()
+                if out:
+                    for line in out.splitlines()[-12:]:
+                        self.line.emit(line)
+                if r.returncode != 0 and not cmd.optional:
+                    self.done.emit(False, f"{cmd.description} 失败（exit {r.returncode}）")
+                    return
+            except Exception as e:  # noqa: BLE001
+                if not cmd.optional:
+                    self.done.emit(False, f"{cmd.description} 失败：{e}")
+                    return
+                self.line.emit(f"[winapk] 跳过：{e}")
+        self.done.emit(True, "")
+
+
+class ExternalVmRuntime(QObject):
+    """通过外部 CLI 管理的虚拟机（VirtualBox / Hyper-V）。
+
+    启动命令是 CLI 调用，进程结束不代表虚拟机停止，因此用轮询检测状态。
+    """
+
+    log_line = Signal(str)
+    state_changed = Signal(str)
+
+    def __init__(self, vm_id: str, plan: LaunchPlan, parent=None) -> None:
+        super().__init__(parent)
+        self.vm_id = vm_id
+        self.plan = plan
+        self.running = False
+        self._worker: _PlanWorker | None = None
+        self._timer = QTimer(self)
+        self._timer.setInterval(4000)
+        self._timer.timeout.connect(self._poll)
+
+    def start(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            raise RuntimeError("虚拟机正在启动中")
+        for note in self.plan.notes:
+            self.log_line.emit(f"[winapk] 提示：{note}")
+        w = _PlanWorker(self.plan, self)
+        w.line.connect(self.log_line.emit)
+        w.done.connect(self._on_done)
+        self._worker = w
+        w.start()
+        self.state_changed.emit("running")
+
+    def _on_done(self, ok: bool, error: str) -> None:
+        if not ok:
+            self.log_line.emit(f"[winapk] {error}")
+            self.running = False
+            self.state_changed.emit("error")
+            self._timer.stop()
+            return
+        self.log_line.emit("[winapk] 启动命令执行完成")
+        self.running = True
+        self._timer.start()
+        self.state_changed.emit("running")
+
+    def _poll(self) -> None:
+        cmd = self.plan.poll
+        if cmd is None:
+            return
+        try:
+            r = subprocess.run(
+                cmd.argv, capture_output=True, text=True,
+                timeout=cmd.timeout or 15, errors="replace",
+            )
+            alive = r.returncode == 0 and (
+                (self.plan.engine == "vbox" and self.plan.display in (r.stdout or ""))
+                or (self.plan.engine == "hyperv" and "RUNNING" in (r.stdout or ""))
+            )
+        except Exception:
+            alive = False
+        if alive != self.running:
+            self.running = alive
+            self.state_changed.emit("running" if alive else "stopped")
+
+    def shutdown(self) -> None:
+        self._timer.stop()
+        cmd = self.plan.stop
+        if cmd is not None:
+            try:
+                subprocess.run(
+                    cmd.argv, capture_output=True, text=True,
+                    timeout=cmd.timeout or 30, errors="replace",
+                )
+                self.log_line.emit(f"[winapk] {cmd.description} 已执行")
+            except Exception as e:  # noqa: BLE001
+                self.log_line.emit(f"[winapk] {cmd.description} 失败：{e}")
+        self.running = False
+        self.state_changed.emit("stopped")
+
+
 class RuntimeManager(QObject):
-    """管理所有 VMRuntime，键为 vm_id。"""
+    """管理所有 VMRuntime 与 ExternalVmRuntime，键为 vm_id。"""
 
     log_line = Signal(str, str)        # vm_id, line
     state_changed = Signal(str, str)   # vm_id, state
@@ -110,6 +231,15 @@ class RuntimeManager(QObject):
         rt.state_changed.connect(lambda st, vid=vm_id: self.state_changed.emit(vid, st))
         self.runtimes[vm_id] = rt
         rt.start(cmd)
+
+    def start_plan(self, vm_id: str, plan: LaunchPlan) -> None:
+        if self.is_running(vm_id):
+            raise RuntimeError("虚拟机已在运行")
+        rt = ExternalVmRuntime(vm_id, plan, self)
+        rt.log_line.connect(lambda line, vid=vm_id: self.log_line.emit(vid, line))
+        rt.state_changed.connect(lambda st, vid=vm_id: self.state_changed.emit(vid, st))
+        self.runtimes[vm_id] = rt
+        rt.start()
 
     def stop(self, vm_id: str) -> None:
         self.runtime(vm_id).shutdown()

@@ -62,6 +62,17 @@
 - [ ] 蓝牙：USB 适配器透传（或自建 HCI 模拟）
 - [ ] 镜像市场扩充（LineageOS / PixelOS 可启动包）
 
+## 阶段 5 — 多引擎整合（已完成）
+
+- [x] 统一后端层：诊断 / 能力矩阵 / 启动计划（`core/backends/`）
+- [x] VirtualBox 后端：VBoxManage 创建 VM、VDI 转换、NAT/ADB 转发、USB 过滤、快照
+- [x] Hyper-V 后端：PowerShell Gen2 VM、VHD 转换、虚拟交换机、portproxy、检查点
+- [x] 引擎中心：四引擎并排诊断、修复入口、任意切换
+- [x] 设备设置按引擎能力禁用不支持项
+- [x] 外部 VM 运行时：命令序列执行 + 状态轮询 + 关机
+
+> VirtualBox / Hyper-V 属于「可立即使用」的实用路线；WHPX 自研内核继续按阶段 1–4 推进。
+
 ## 风险与备选
 
 | 风险 | 说明 | 备选 |

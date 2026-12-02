@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import Qt
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
 
 from .. import __app_name__, __version__
 from ..core import adb
+from ..core.backends import ENGINE_LABELS, EngineRegistry
 from ..core.imageprep import inspect
 from ..core.images import create_data_disk
 from ..core.machine import RuntimeManager, VMRuntime
@@ -23,6 +25,7 @@ from ..core.store import ProfileStore, VMProfile, data_dir
 from ..core.whpx import diagnose as whpx_diagnose
 from ..core.workers import ImagePrepWorker
 from .create_vm_dialog import CreateVMDialog
+from .engine_center import EngineCenterDialog
 from .rom_store_dialog import RomStoreDialog
 from .vm_settings_dialog import VMSettingsDialog
 from .whpx_console import WhpxConsoleDialog
@@ -37,6 +40,7 @@ class MainWindow(QMainWindow):
         self.store = ProfileStore()
         self.app_settings = SettingsStore()
         self.backend: QemuBackend = detect_backend()
+        self.engines = EngineRegistry.create(self.backend)
         self.runtimes = RuntimeManager(self)
         self.runtimes.log_line.connect(self._on_runtime_log)
         self.runtimes.state_changed.connect(self._on_runtime_state)
@@ -66,8 +70,14 @@ class MainWindow(QMainWindow):
         top.addSpacing(12)
         top.addWidget(QLabel("虚拟化引擎"))
         self.cb_engine = QComboBox()
-        self.cb_engine.addItem("WHPX 自研内核（无第三方依赖）", "whpx")
-        self.cb_engine.addItem("QEMU", "qemu")
+        descriptions = {
+            "whpx": "WHPX 自研内核（无第三方依赖）",
+            "qemu": "QEMU（兼容性最好）",
+            "vbox": "VirtualBox（USB / 快照完善）",
+            "hyperv": "Hyper-V（原生高性能）",
+        }
+        for eid in ("whpx", "qemu", "vbox", "hyperv"):
+            self.cb_engine.addItem(descriptions[eid], eid)
         idx = self.cb_engine.findData(self.app_settings.settings.backend)
         self.cb_engine.setCurrentIndex(max(0, idx))
         self.cb_engine.currentIndexChanged.connect(self._on_engine_changed)
@@ -123,23 +133,15 @@ class MainWindow(QMainWindow):
     def _refresh_status(self) -> None:
         adb_path = adb.find_adb()
         adb_txt = "已就绪" if adb_path else "未安装（安装 APK 时会提示下载）"
-
-        if self.app_settings.settings.backend == "whpx":
-            try:
-                d = whpx_diagnose()
-                engine = f"WHPX: {d.summary()}"
-            except Exception as e:  # noqa: BLE001
-                engine = f"WHPX: 诊断失败（{e}）"
-            self.statusBar().showMessage(f"{engine}　|　ADB: {adb_txt}", 0)
-            return
-
-        be = self.backend
-        if not be.available:
-            self.statusBar().showMessage(
-                "未检测到 QEMU！请安装 QEMU 或把文件放入 " + str(data_dir() / "qemu"), 0
-            )
-            return
-        self.statusBar().showMessage(f"QEMU: {be.summary()}　|　ADB: {adb_txt}", 0)
+        eid = self.app_settings.settings.backend
+        try:
+            d = self.engines.get(eid).diagnose()
+            engine_txt = f"{ENGINE_LABELS.get(eid, eid)}: {d.summary}"
+            if d.hint:
+                engine_txt += f"　|　{d.hint}"
+        except Exception as e:  # noqa: BLE001
+            engine_txt = f"引擎诊断失败（{e}）"
+        self.statusBar().showMessage(f"{engine_txt}　|　ADB: {adb_txt}", 0)
 
     def _on_engine_changed(self, _idx: int) -> None:
         self.app_settings.settings.backend = self.cb_engine.currentData()
@@ -147,8 +149,22 @@ class MainWindow(QMainWindow):
         self._refresh_status()
 
     def _on_engine_check(self) -> None:
-        """打开引擎自检窗口（WHPX 环境诊断 + 内核引导 + 串口控制台）。"""
-        WhpxConsoleDialog(self.app_settings.settings.whpx_ram_mb, self).exec()
+        """打开引擎中心：四种引擎的诊断、能力与修复入口。"""
+        dlg = EngineCenterDialog(
+            self.engines, self.app_settings.settings.backend, self
+        )
+        dlg.engine_selected.connect(self._select_engine)
+        dlg.exec()
+
+    def _select_engine(self, eid: str) -> None:
+        idx = self.cb_engine.findData(eid)
+        if idx >= 0:
+            # setCurrentIndex 会触发 _on_engine_changed
+            self.cb_engine.setCurrentIndex(idx)
+        else:
+            self.app_settings.settings.backend = eid
+            self.app_settings.save()
+            self._refresh_status()
 
     # ------------------------------------------------------------- 列表逻辑
     def _refresh_vm_list(self) -> None:
@@ -257,7 +273,11 @@ class MainWindow(QMainWindow):
         if self.runtimes.is_running(vm.id):
             QMessageBox.warning(self, "无法修改", "请先关闭虚拟机再修改设备设置")
             return
-        if VMSettingsDialog(vm, self.backend, self).exec() == QDialog.Accepted:
+        eid = self.app_settings.settings.backend
+        caps = self.engines.capabilities(eid)
+        if VMSettingsDialog(
+            vm, self.backend, self, caps=caps, engine_label=ENGINE_LABELS.get(eid, eid)
+        ).exec() == QDialog.Accepted:
             self.store.update(vm)
             self._on_select_vm(self.vm_list.currentRow())
 
@@ -269,34 +289,33 @@ class MainWindow(QMainWindow):
         if self.runtimes.is_running(vm.id):
             return
 
+        eid = self.app_settings.settings.backend
+
         # 自研 WHPX 内核路径（不依赖 QEMU）
-        if self.app_settings.settings.backend == "whpx":
-            d = whpx_diagnose()
+        if eid == "whpx":
+            d = self.engines.get("whpx").diagnose()
             if not d.usable:
                 box = QMessageBox(self)
                 box.setIcon(QMessageBox.Warning)
                 box.setWindowTitle("WHPX 内核未就绪")
                 box.setText(d.summary())
                 box.setInformativeText(
-                    "自研内核直接调用 Windows 的 WHPX 分区接口。\n"
-                    "在控制台里点「一键启用虚拟化（管理员）」，脚本执行完成后重启电脑即可。"
+                    "在引擎中心点「一键启用虚拟化（管理员）」，脚本执行完成后重启电脑即可。"
                 )
-                b_open = box.addButton("打开控制台并启用", QMessageBox.AcceptRole)
+                b_open = box.addButton("打开引擎中心", QMessageBox.AcceptRole)
                 box.addButton("取消", QMessageBox.RejectRole)
                 box.exec()
                 if box.clickedButton() is b_open:
-                    WhpxConsoleDialog(self.app_settings.settings.whpx_ram_mb, self).exec()
+                    self._on_engine_check()
                 return
             WhpxConsoleDialog(getattr(vm, "ram_mb", 0) or self.app_settings.settings.whpx_ram_mb, self).exec()
             return
 
-        if not self.backend.available:
-            QMessageBox.critical(
-                self, "缺少 QEMU",
-                "未检测到 QEMU。\n请把便携版 QEMU 的 qemu-system-x86_64.exe 等文件放到:\n"
-                f"{data_dir() / 'qemu'}",
-            )
+        if eid != "qemu" and (not vm.system_image or not Path(vm.system_image).exists()):
+            QMessageBox.warning(self, "缺少系统镜像",
+                                "这台虚拟机还没有有效的系统镜像，请从「镜像市场」下载或手动指定。")
             return
+
         if not vm.system_image or not Path(vm.system_image).exists():
             QMessageBox.warning(self, "缺少系统镜像",
                                 "这台虚拟机还没有有效的系统镜像，请从「镜像市场」下载或手动指定。")
@@ -337,7 +356,39 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("镜像准备失败", 5000)
         QMessageBox.critical(self, "镜像准备失败", msg)
 
+    def _start_external(self, vm: VMProfile, eid: str, prepared_image: str) -> None:
+        """VirtualBox / Hyper-V：按启动计划执行 CLI 命令。"""
+        d = self.engines.get(eid).diagnose()
+        if not d.usable:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Warning)
+            box.setWindowTitle(f"{ENGINE_LABELS.get(eid, eid)} 未就绪")
+            box.setText(d.summary())
+            box.setInformativeText(d.hint or "请先在引擎中心完成安装/启用。")
+            b_open = box.addButton("打开引擎中心", QMessageBox.AcceptRole)
+            box.addButton("取消", QMessageBox.RejectRole)
+            box.exec()
+            if box.clickedButton() is b_open:
+                self._on_engine_check()
+            return
+        try:
+            profile = replace(vm, system_image=prepared_image or vm.system_image)
+            plan = self.engines.build_plan(eid, profile)
+            for note in plan.notes:
+                self.log_view.appendPlainText(f"[winapk] 提示：{note}")
+            for cmd in plan.steps:
+                if cmd.description:
+                    self.log_view.appendPlainText(f"[winapk] {cmd.description}")
+            self.runtimes.start_plan(vm.id, plan)
+            self._refresh_vm_list()
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.critical(self, "启动失败", str(e))
+
     def _launch(self, vm: VMProfile, prepared_image: str) -> None:
+        eid = self.app_settings.settings.backend
+        if eid in ("vbox", "hyperv"):
+            self._start_external(vm, eid, prepared_image)
+            return
         try:
             cfg = vm.to_launch()
             cfg.system_image = prepared_image

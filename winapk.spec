@@ -8,6 +8,7 @@ a = Analysis(
     binaries=[],
     datas=[
         ("tools/enable-whpx.cmd", "tools"),
+        ("tools/enable-hyperv.cmd", "tools"),
     ],
     hiddenimports=[
         "winapk.core.qemu",
@@ -21,6 +22,11 @@ a = Analysis(
         "winapk.core.whpx.linuxboot",
         "winapk.core.whpx.cpuid",
         "winapk.core.whpx.selftest",
+        "winapk.core.whpx.run",
+        "winapk.core.backends",
+        "winapk.core.backends.base",
+        "winapk.core.backends.vbox",
+        "winapk.core.backends.hyperv",
     ],
     hookspath=[],
     runtime_hooks=[],
